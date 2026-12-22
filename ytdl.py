@@ -6,6 +6,7 @@ import functools
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 try:
@@ -15,13 +16,19 @@ except ImportError:
     sys.exit(1)
 
 
-# YouTube's default innertube clients (android_vr et al.) now hand out media
-# URLs that answer HTTP 403 on the actual byte range request. The *_embedded
-# clients still serve signed, audio-only DASH formats, so pin those first and
-# leave the yt-dlp defaults as a trailing fallback.
-YOUTUBE_PLAYER_CLIENTS = ['web_embedded', 'tv_embedded', 'default']
+# YouTube serves each innertube client differently, and refuses them
+# differently: "visionos" gives good audio-only streams, but a fair share of
+# the media URLs it hands out answer HTTP 403 partway through; "tv_samsung"
+# (part of yt-dlp's defaults) works for some videos and 403s on others;
+# "web_embedded" only has combined video+audio streams. yt-dlp commits to one
+# client's URL per run, so listing them together is no fallback. Each entry
+# here is a separate attempt instead (see with_youtube_fallback).
+# A 403 sticks to its media URL, so repeating a route helps: every attempt
+# asks YouTube for a fresh one.
+YOUTUBE_ROUTES = ('visionos', 'visionos', 'visionos', 'default', 'web_embedded')
 
-EXTRACTOR_ARGS = {'youtube': {'player_client': YOUTUBE_PLAYER_CLIENTS}}
+# Pause before another attempt, so a refusal is not answered with a burst.
+_RETRY_DELAY = 1.5
 
 # The app runs windowless; without this flag every helper spawn (deno probe,
 # ffmpeg) flashes a console window in front of the UI on Windows.
@@ -33,11 +40,91 @@ _EXE = '.exe' if os.name == 'nt' else ''
 # uploaded file (often WAV/AIFF/FLAC) as format_id "download". Its bitrate is
 # unlisted, so plain bestaudio can rank a 160k transcode above it; name it
 # explicitly. Other extractors have no such id and fall through untouched.
-AUDIO_FORMAT = 'bestaudio[format_id=download]/bestaudio/best'
+# Sources without a separate audio stream carry the same audio at every size
+# from 360p up, so do not fetch a large video just to discard it.
+ANY_AUDIO_FORMAT = 'bestaudio/best[height<=480]/best'
+AUDIO_FORMAT = f'bestaudio[format_id=download]/{ANY_AUDIO_FORMAT}'
 
 
 def is_soundcloud(url: str) -> bool:
     return bool(re.match(r'https?://([^/]+\.)?(soundcloud\.com|snd\.sc)/', url))
+
+
+def is_youtube(url: str) -> bool:
+    return bool(re.match(
+        r'(https?://)?([^/]+\.)?(youtube\.com|youtube-nocookie\.com|youtu\.be)/',
+        url or '', re.IGNORECASE))
+
+
+def _is_bot_check(msg: str) -> bool:
+    # YouTube's own text uses a curly apostrophe, so match around it.
+    return 'sign in to confirm you' in msg and 'not a bot' in msg
+
+
+def _is_forbidden(msg: str) -> bool:
+    return 'http error 403' in msg or 'forbidden' in msg
+
+
+def with_youtube_fallback(url: str, ydl_opts: dict, run, on_retry=None):
+    """
+    Return ``run(opts)``, working through YOUTUBE_ROUTES while YouTube refuses.
+
+    *run* receives a copy of *ydl_opts* with the route's client filled in and
+    must do the whole extraction, so that each attempt gets new media URLs.
+    *on_retry* is called before each further attempt. Errors another route
+    cannot fix (private video, no network) are raised at once, and other
+    sites get a single plain attempt.
+    """
+    if not is_youtube(url):
+        return run(dict(ydl_opts))
+
+    routes = list(YOUTUBE_ROUTES)
+    refusal = None   # the most telling error so far, raised if all routes fail
+    while routes:
+        route = routes.pop(0)
+        opts = dict(ydl_opts)
+        opts['extractor_args'] = {'youtube': {'player_client': [route]}}
+        try:
+            return run(opts)
+        except yt_dlp.utils.DownloadError as exc:
+            msg = str(exc).lower()
+            # ffmpeg fetches excerpts itself and reports a 403 only as an exit
+            # code.
+            forbidden = _is_forbidden(msg) or 'ffmpeg exited with code' in msg
+            bot_check = _is_bot_check(msg)
+            no_formats = 'requested format is not available' in msg
+            if not (forbidden or bot_check or no_formats):
+                raise
+            if refusal is None or not no_formats:
+                refusal = exc
+            if not forbidden:
+                # Only a 403 is down to luck; otherwise go to the next client.
+                routes = [r for r in routes if r != route]
+        if routes:
+            if on_retry:
+                on_retry()
+            time.sleep(_RETRY_DELAY)
+    raise refusal
+
+
+def download_error_message(exc: Exception, url: str = '') -> str | None:
+    """Plain-language text for a yt-dlp failure, or None if unrecognized."""
+    msg = str(exc).lower()
+    if _is_bot_check(msg):
+        return (
+            'YouTube is temporarily blocking requests from your internet '
+            'connection. This is not a problem with the link. Wait a while and '
+            'try again, or switch to another network (such as a phone hotspot).'
+        )
+    if _is_forbidden(msg):
+        return forbidden_hint(url)
+    if 'unavailable' in msg or 'private' in msg:
+        return 'Video is unavailable or private.'
+    if 'unsupported url' in msg or 'not a valid url' in msg:
+        return 'Invalid or unsupported URL.'
+    if 'network' in msg or 'unable to download' in msg:
+        return 'Network error — check your internet connection.'
+    return None
 
 
 # Shared with the Flask app's settings endpoints; defined here so the
@@ -367,7 +454,6 @@ def download_audio(
         'progress_hooks': hooks,
         'quiet': not verbose,
         'no_warnings': not verbose,
-        'extractor_args': EXTRACTOR_ARGS,
     }
     apply_soundcloud_auth(ydl_opts, url)
 
@@ -399,37 +485,66 @@ def download_audio(
 
     ydl_opts['postprocessor_hooks'] = [_pp_hook]
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
+    # Attempts may differ in format, so never resume one from another's partial
+    # file, and remove what a refused attempt left behind.
+    ydl_opts['continuedl'] = False
+    partials: set[str] = set()
 
-        if details is not None:
-            details['format_id'] = info.get('format_id') or ''
-            details['abr'] = info.get('abr') or 0
-            details['sc_token_rejected'] = bool(catcher) and any(
-                'token is invalid' in w.lower() for w in catcher.warnings
-            )
+    def _track_partial(d: dict) -> None:
+        if d.get('tmpfilename'):
+            partials.add(d['tmpfilename'])
 
-        if normalizing:
-            mp3_path = _normalize_download(
-                ydl, info, ffmpeg_bin or 'ffmpeg', normalize, progress_hook, details,
-            )
-        # 1. Best: postprocessor hook gave us the exact path yt-dlp wrote.
-        elif captured and Path(captured[-1]).exists():
-            mp3_path = captured[-1]
-        # 2. Good: derive from yt-dlp's own filename logic + swap extension.
-        elif Path(ydl.prepare_filename(info)).with_suffix('.mp3').exists():
-            mp3_path = str(Path(ydl.prepare_filename(info)).with_suffix('.mp3'))
-        else:
-            # 3. Last resort: find the most recently modified .mp3 in the output dir.
-            mp3s = sorted(out.glob('*.mp3'), key=lambda p: p.stat().st_mtime, reverse=True)
-            if mp3s:
-                mp3_path = str(mp3s[0])
+    hooks.append(_track_partial)
+
+    def _drop_partials() -> None:
+        for partial in partials:
+            if partial.endswith('.part'):
+                Path(partial).unlink(missing_ok=True)
+        partials.clear()
+
+    def _on_retry() -> None:
+        _drop_partials()
+        if progress_hook:
+            progress_hook({'status': 'retrying'})
+
+    def _fetch(opts: dict) -> str:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+
+            if details is not None:
+                details['format_id'] = info.get('format_id') or ''
+                details['abr'] = info.get('abr') or 0
+                details['sc_token_rejected'] = bool(catcher) and any(
+                    'token is invalid' in w.lower() for w in catcher.warnings
+                )
+
+            if normalizing:
+                mp3_path = _normalize_download(
+                    ydl, info, ffmpeg_bin or 'ffmpeg', normalize, progress_hook, details,
+                )
+            # 1. Best: postprocessor hook gave us the exact path yt-dlp wrote.
+            elif captured and Path(captured[-1]).exists():
+                mp3_path = captured[-1]
+            # 2. Good: derive from yt-dlp's own filename logic + swap extension.
+            elif Path(ydl.prepare_filename(info)).with_suffix('.mp3').exists():
+                mp3_path = str(Path(ydl.prepare_filename(info)).with_suffix('.mp3'))
             else:
-                raise FileNotFoundError(f"Could not locate the downloaded MP3 in {out}")
+                # 3. Last resort: find the most recently modified .mp3 in the output dir.
+                mp3s = sorted(out.glob('*.mp3'), key=lambda p: p.stat().st_mtime, reverse=True)
+                if mp3s:
+                    mp3_path = str(mp3s[0])
+                else:
+                    raise FileNotFoundError(f"Could not locate the downloaded MP3 in {out}")
 
-        mp3_path = rename_by_tags(mp3_path, info)
+            mp3_path = rename_by_tags(mp3_path, info)
 
-        return mp3_path
+            return mp3_path
+
+    try:
+        return with_youtube_fallback(url, ydl_opts, _fetch, _on_retry)
+    except yt_dlp.utils.DownloadError:
+        _drop_partials()
+        raise
 
 
 def find_ffmpeg() -> str | None:
@@ -543,7 +658,10 @@ def forbidden_hint(url: str = '') -> str:
                     f'update (yt-dlp {newer}) has just been downloaded — '
                     'quit and reopen YouTrax, then try again.'
                 )
-            return f'{base} A YouTube change may have outpaced this build.'
+            return (
+                f'{base} YouTrax tried several ways and all were refused. '
+                'Wait a few minutes, then try again.'
+            )
         return f'{base} Updating yt-dlp usually fixes this: pip install -U yt-dlp'
 
     if not getattr(sys, 'frozen', False):
@@ -625,12 +743,11 @@ def download_excerpt(url: str, output_dir: str, start: float = 30.0,
     from yt_dlp.utils import download_range_func
 
     ydl_opts: dict = {
-        'format': 'bestaudio/best',
+        'format': ANY_AUDIO_FORMAT,
         'outtmpl': str(out / '%(id)s.%(ext)s'),
         'noplaylist': True,
         'quiet': True,
         'no_warnings': True,
-        'extractor_args': EXTRACTOR_ARGS,
         'download_ranges': download_range_func(None, [(start, start + duration)]),
         'force_keyframes_at_cuts': False,
     }
@@ -650,9 +767,12 @@ def download_excerpt(url: str, output_dir: str, start: float = 30.0,
     if ffmpeg_bin:
         ydl_opts['ffmpeg_location'] = ffmpeg_bin
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        return ydl.prepare_filename(info)
+    def _fetch(opts: dict) -> str:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            return ydl.prepare_filename(info)
+
+    return with_youtube_fallback(url, ydl_opts, _fetch)
 
 
 # ---------------------------------------------------------------------------
@@ -688,17 +808,7 @@ def main() -> None:
         output_file = download_audio(args.url, output_dir=args.output)
         print(f"Saved to: {output_file}")
     except yt_dlp.utils.DownloadError as exc:
-        msg = str(exc).lower()
-        if 'http error 403' in msg or 'forbidden' in msg:
-            print(f"Error: {forbidden_hint(args.url)}", file=sys.stderr)
-        elif 'unavailable' in msg or 'private' in msg:
-            print("Error: Video is unavailable or private.", file=sys.stderr)
-        elif 'unsupported url' in msg or 'not a valid url' in msg:
-            print("Error: Invalid or unsupported URL.", file=sys.stderr)
-        elif 'unable to download' in msg or 'network' in msg:
-            print("Error: Network error — check your internet connection.", file=sys.stderr)
-        else:
-            print(f"Error: {exc}", file=sys.stderr)
+        print(f"Error: {download_error_message(exc, args.url) or exc}", file=sys.stderr)
         sys.exit(1)
     except KeyboardInterrupt:
         print("\nCancelled.", file=sys.stderr)

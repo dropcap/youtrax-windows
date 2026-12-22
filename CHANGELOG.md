@@ -9,6 +9,11 @@ release time — add bullets there as changes land.
 
 ## [Unreleased]
 
+### Fixed
+- Far fewer YouTube downloads fail with "HTTP 403". When YouTube refuses a download, YouTrax now tries again with a fresh link and then by other routes before giving up
+- YouTube's "Sign in to confirm you're not a bot" block now shows a plain explanation and what to do, instead of technical instructions. YouTrax tries its other routes first
+- The scripts needed to unlock some YouTube audio were missing from the app. They are now included, and automatic yt-dlp updates keep them in step
+
 ## [2.3.0] - 2026-11-15
 
 ### Added

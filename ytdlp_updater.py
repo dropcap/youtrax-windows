@@ -16,6 +16,11 @@ simply be placed ahead of the frozen one on sys.path:
     the same synchronously; the 403 error path calls it so the failure message
     can say an update is already waiting.
 
+yt-dlp solves YouTube's JavaScript challenges with scripts from a companion
+package, yt-dlp-ejs, and rejects any version but the one it was released with.
+Both are therefore downloaded together, and a yt-dlp without its matching
+scripts is never activated.
+
 Wheels are fetched from PyPI over HTTPS and verified against the sha256 digest
 PyPI reports before anything is unpacked. Everything is best-effort: no
 network, a bad download, or an unwritable disk must never break the app, which
@@ -33,6 +38,8 @@ import threading
 log = logging.getLogger(__name__)
 
 _PYPI_URL = 'https://pypi.org/pypi/yt-dlp/json'
+_EJS_PYPI_URL = 'https://pypi.org/pypi/yt-dlp-ejs/{version}/json'
+_EJS_PIN_RE = re.compile(r'^yt-dlp-ejs\s*==\s*([\w.]+)')
 _VERSION_FILE = 'ytdlp_bundled_version.txt'  # written into the bundle by the spec
 _VERSION_DIR_RE = re.compile(r'^\d+(\.\d+)*$')
 
@@ -73,17 +80,36 @@ def _bundled_version() -> str | None:
         return None
 
 
+def _read_version(path: str, name: str) -> str | None:
+    """The string assigned to *name* in the Python file *path*, or None."""
+    try:
+        with open(path, encoding='utf-8') as f:
+            match = re.search(rf"\b{name}\s*=\s*['\"]([^'\"]+)['\"]", f.read())
+        return match.group(1) if match else None
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _has_matching_ejs(path: str) -> bool:
+    """Whether *path* holds the solver scripts its yt_dlp expects."""
+    wanted = _read_version(
+        os.path.join(path, 'yt_dlp', 'extractor', 'youtube', 'jsc', '_builtin',
+                     'vendor', '_info.py'), 'VERSION')
+    if not wanted:
+        return True   # this yt-dlp does not name a version to match
+    found = _read_version(os.path.join(path, 'yt_dlp_ejs', '_version.py'), 'version')
+    # yt-dlp itself compares only major.minor.
+    return bool(found) and found.split('.')[:2] == wanted.split('.')[:2]
+
+
 def _dir_version(path: str) -> str | None:
-    """Version of the yt_dlp package under *path*, or None if it looks broken."""
+    """Version of the yt_dlp package under *path*, or None if it is unusable."""
     pkg = os.path.join(path, 'yt_dlp')
     if not os.path.isfile(os.path.join(pkg, '__init__.py')):
         return None
-    try:
-        with open(os.path.join(pkg, 'version.py'), encoding='utf-8') as f:
-            match = re.search(r"__version__\s*=\s*['\"]([^'\"]+)['\"]", f.read())
-        return match.group(1) if match else None
-    except Exception:
+    if not _has_matching_ejs(path):
         return None
+    return _read_version(os.path.join(pkg, 'version.py'), '__version__')
 
 
 def _downloaded_releases() -> list[tuple[tuple, str, str]]:
@@ -184,20 +210,47 @@ def _fetch_json(url: str, timeout: float):
         return json.load(resp)
 
 
-def _download_release(url: str, sha256: str, version: str, timeout: float) -> None:
-    """Fetch a yt-dlp wheel, verify its digest, and unpack it for next launch."""
+def _fetch_wheel(files: list, timeout: float) -> bytes:
+    """Download the universal wheel among PyPI's *files*, checking its digest."""
     import hashlib
-    import io
-    import shutil
     import urllib.request
-    import zipfile
 
-    req = urllib.request.Request(url, headers={'User-Agent': 'YouTrax-updater/1.0'})
+    wheel = next(f for f in files if f['filename'].endswith('py3-none-any.whl'))
+    req = urllib.request.Request(wheel['url'], headers={'User-Agent': 'YouTrax-updater/1.0'})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         payload = resp.read()
 
-    if hashlib.sha256(payload).hexdigest() != sha256:
+    if hashlib.sha256(payload).hexdigest() != wheel['digests']['sha256']:
         raise ValueError('wheel digest mismatch')
+    return payload
+
+
+def _unpack(payload: bytes, package: str, dest: str) -> None:
+    """Extract only *package* from a wheel into *dest*."""
+    import io
+    import zipfile
+
+    with zipfile.ZipFile(io.BytesIO(payload)) as wheel:
+        for member in wheel.namelist():
+            # Refuse anything that could escape the staging dir (absolute
+            # paths or ".." components).
+            parts = member.split('/')
+            if parts[0] != package or '..' in parts or member.startswith('/'):
+                continue
+            wheel.extract(member, dest)
+
+
+def _download_release(data: dict, version: str, timeout: float) -> None:
+    """Fetch yt-dlp and its solver scripts, and unpack them for next launch."""
+    import shutil
+
+    payloads = {'yt_dlp': _fetch_wheel(data['urls'], timeout)}
+    for requirement in data['info'].get('requires_dist') or []:
+        pin = _EJS_PIN_RE.match(requirement)
+        if pin:
+            ejs = _fetch_json(_EJS_PYPI_URL.format(version=pin.group(1)), timeout)
+            payloads['yt_dlp_ejs'] = _fetch_wheel(ejs['urls'], timeout)
+            break
 
     root = _runtime_root()
     staging = os.path.join(root, f'{version}.partial-{os.getpid()}')
@@ -205,14 +258,8 @@ def _download_release(url: str, sha256: str, version: str, timeout: float) -> No
     shutil.rmtree(staging, ignore_errors=True)
     os.makedirs(staging)
     try:
-        with zipfile.ZipFile(io.BytesIO(payload)) as wheel:
-            for member in wheel.namelist():
-                # Only the package itself; refuse anything that could escape
-                # the staging dir (absolute paths or ".." components).
-                parts = member.split('/')
-                if parts[0] != 'yt_dlp' or '..' in parts or member.startswith('/'):
-                    continue
-                wheel.extract(member, staging)
+        for package, payload in payloads.items():
+            _unpack(payload, package, staging)
         # yt-dlp zero-pads its version (2026.08.19) where PyPI normalizes it
         # (2026.8.19), so compare numerically rather than as strings.
         extracted = _dir_version(staging)
@@ -251,10 +298,7 @@ def update_now(timeout: float = 15.0) -> str | None:
         if _parse(latest) <= _parse(active):
             return None
 
-        wheel = next(
-            f for f in data['urls'] if f['filename'].endswith('py3-none-any.whl')
-        )
-        _download_release(wheel['url'], wheel['digests']['sha256'], latest, timeout)
+        _download_release(data, latest, timeout)
         log.info('downloaded yt-dlp %s (running %s); active after restart',
                  latest, active)
         return latest

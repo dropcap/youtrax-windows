@@ -1,4 +1,4 @@
-yt-dlp>=2026.7.4
+yt-dlp[default]>=2026.12.12  # [default] adds yt-dlp-ejs, the YouTube challenge solver
 flask>=3.0.0
 imageio-ffmpeg>=0.5.1  # bundles a static FFmpeg binary — no system install needed
 pywebview>=5.0         # native window with embedded webview

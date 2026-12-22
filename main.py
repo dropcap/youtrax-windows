@@ -232,12 +232,7 @@ def get_info():
     try:
         return jsonify(info_for_url(url))
     except yt_dlp.utils.DownloadError as exc:
-        msg = str(exc).lower()
-        if 'unavailable' in msg or 'private' in msg:
-            return jsonify(error='Video is unavailable or private.'), 400
-        if 'unsupported url' in msg or 'not a valid url' in msg:
-            return jsonify(error='Invalid or unsupported URL.'), 400
-        return jsonify(error=str(exc)), 400
+        return jsonify(error=download_error_message(exc, url) or str(exc)), 400
     except Exception as exc:
         return jsonify(error=str(exc)), 400
 

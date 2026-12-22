@@ -16,10 +16,10 @@ from version import get_changelog, get_version
 from tagger import apply_tags, title_with_artist
 from bpm import detect_bpm
 from ytdl import (
-    EXTRACTOR_ARGS, SETTINGS_FILE, apply_soundcloud_auth, download_excerpt,
-    find_ffmpeg, forbidden_hint, is_soundcloud, progressive_stream_url, sanitize_filename,
+    SETTINGS_FILE, apply_soundcloud_auth, download_error_message, download_excerpt,
+    find_ffmpeg, find_js_runtimes, is_soundcloud, progressive_stream_url, sanitize_filename,
     soundcloud_oauth_token, soundcloud_token_from_browser,
-    store_soundcloud_token,
+    store_soundcloud_token, with_youtube_fallback,
 )
 
 
@@ -126,6 +126,9 @@ def _run_download(job_id: str, url: str, output_dir: str, tags: dict,
                 job['status'] = 'processing'
             elif d['status'] == 'normalizing':
                 job['status'] = 'normalizing'
+            elif d['status'] == 'retrying':
+                # YouTube refused this attempt; another route starts from zero.
+                job.update(status='starting', percent=0, downloaded=0, speed=0, eta=0)
 
     with _lock:
         _jobs[job_id] = {
@@ -251,17 +254,7 @@ def _run_download(job_id: str, url: str, output_dir: str, tags: dict,
                 filename=Path(output_file).name,
             )
     except yt_dlp.utils.DownloadError as exc:
-        msg = str(exc).lower()
-        if 'http error 403' in msg or 'forbidden' in msg:
-            error = forbidden_hint(url)
-        elif 'unavailable' in msg or 'private' in msg:
-            error = 'Video is unavailable or private.'
-        elif 'unsupported url' in msg or 'not a valid url' in msg:
-            error = 'Invalid or unsupported URL.'
-        elif 'network' in msg or 'unable to download' in msg:
-            error = 'Network error — check your internet connection.'
-        else:
-            error = f'Download failed: {exc}'
+        error = download_error_message(exc, url) or f'Download failed: {exc}'
         with _lock:
             _jobs[job_id].update(status='error', error=error)
     except Exception as exc:  # noqa: BLE001
@@ -375,11 +368,17 @@ def info_for_url(url: str) -> dict:
         'quiet': True,
         'no_warnings': True,
         'noplaylist': True,
-        'extractor_args': EXTRACTOR_ARGS,
     }
     apply_soundcloud_auth(ydl_opts, url)
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=False)
+    js_runtimes = find_js_runtimes()
+    if js_runtimes:
+        ydl_opts['js_runtimes'] = js_runtimes
+
+    def fetch(opts: dict) -> dict:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            return ydl.extract_info(url, download=False)
+
+    info = with_youtube_fallback(url, ydl_opts, fetch)
 
     thumbnail = info.get('thumbnail') or ''
     artwork_thumb = artwork_full = ''
@@ -451,12 +450,7 @@ def get_info():
     try:
         return jsonify(info_for_url(url))
     except yt_dlp.utils.DownloadError as exc:
-        msg = str(exc).lower()
-        if 'unavailable' in msg or 'private' in msg:
-            return jsonify(error='Video is unavailable or private.'), 400
-        if 'unsupported url' in msg or 'not a valid url' in msg:
-            return jsonify(error='Invalid or unsupported URL.'), 400
-        return jsonify(error=str(exc)), 400
+        return jsonify(error=download_error_message(exc, url) or str(exc)), 400
     except Exception as exc:
         return jsonify(error=str(exc)), 400
 

@@ -20,6 +20,12 @@ with open(_ytdlp_version_file, 'w') as _f:
 _deno = os.path.join('vendor', 'deno.exe')
 _deno_datas = [(_deno, '.')] if os.path.isfile(_deno) else []
 
+# Without these scripts the bundled Deno has nothing to run, and most of
+# YouTube's clients return no audio. Fail the build rather than ship that.
+_ejs_datas = collect_data_files('yt_dlp_ejs', includes=['**/*.js'])
+if not _ejs_datas:
+    raise SystemExit('yt-dlp-ejs is missing: pip install -r requirements.txt')
+
 a = Analysis(
     ['main.py'],
     pathex=[],
@@ -27,6 +33,7 @@ a = Analysis(
     datas=[
         ('templates', 'templates'),
         *collect_data_files('yt_dlp'),
+        *_ejs_datas,
         *collect_data_files('imageio_ffmpeg'),
         *_deno_datas,
         (_ytdlp_version_file, '.'),
@@ -43,6 +50,7 @@ a = Analysis(
         'jinja2',
         'jinja2.ext',
         *collect_submodules('yt_dlp'),
+        *collect_submodules('yt_dlp_ejs'),
         'imageio_ffmpeg',
         'webview',
         'ytdlp_updater',
